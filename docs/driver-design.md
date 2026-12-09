@@ -339,6 +339,38 @@ device-node policy where the rest of it already lives. The packaged
 removes the host `uaccess` tag; the short-lived udev ACL helper grants only that
 UID read access after the node has been created.
 
+### Control versus capture
+
+Read access to a render node is what a capture consumer needs, and capture is
+already gated on the owner fd or a bound session token. Taking control of an
+output is not: `SET_OUTPUT` on an idle output connects a monitor the desktop
+compositor extends onto, and DRM does not check the open mode on driver
+ioctls. Requiring `O_RDWR` would not help either. The packaged policy keeps the
+node read-only on purpose, and logind recalculates the ACL mask when the active
+session changes, so a writable fd does not reliably mean an administrator
+granted it.
+
+The driver therefore gates control on the opener's credentials. Each platform
+device has a root-writable `hermes_kms_control_uid` attribute (empty when unset,
+`-1` clears it). When it is set, only descriptors whose opener had that host
+uid as fsuid, or `CAP_SYS_ADMIN` in the initial user namespace, may connect an
+output, or disconnect or reconfigure one they do not own. When it is unset, a
+configfs card's `access_uid` plays the same role. With neither, any opener may
+connect an idle output, as before. An existing owner is never refused, so
+changing the controller does not tear down a running session. The comparison
+uses kernel uids, so a Hermes account inside a user namespace matches by its
+host uid.
+
+The packaged udev helper sets the attribute to the uid in
+`/etc/hermes-kms/session-user` on host, general and session cards (it leaves it
+unset on cards with `access_uid`) before granting any ACL, and clears it when no
+valid account is configured. `SELECT_OUTPUT` only changes the calling fd's own
+target and cannot select another session's active output, and the owner-only
+`SESSION_ACCESS` operations need ownership, which only `SET_OUTPUT` grants, so
+neither needs a separate check. `GET_*`, `WAIT_*`, `ACQUIRE_*`, `BIND` and
+`UNBIND` stay available to any opener, subject to the existing session-token
+rules.
+
 The UID must resolve to a real account. The ACL helper removes stale entries on
 change and checks the account before granting access, so a card naming a UID
 that does not exist remains root-only rather than falling back to a wider grant.

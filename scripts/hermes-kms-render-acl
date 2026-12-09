@@ -12,9 +12,38 @@ node=/dev/dri/${1##*/}
 [ -c "$node" ] || exit 0
 role=$(cat "/sys${platform}/hermes_kms_role")
 uid=$(cat "/sys${platform}/hermes_kms_access_uid")
+control_file=/sys${platform}/hermes_kms_control_uid
+user_file=/etc/hermes-kms/session-user
+
+# Reading the render node is enough to capture only with the owner's session
+# token, but connecting an output needs no token. Name the one account that may
+# do that; "-1" leaves the driver's own rule (access_uid, else any opener). A
+# driver without the attribute keeps that rule too.
+set_controller() {
+	[ -w "$control_file" ] || return 0
+	printf '%s\n' "$1" >"$control_file" || true
+}
+
+# The configured Hermes account, or nothing.
+configured_uid() {
+	[ ! -e "$user_file" ] || [ ! -L "$user_file" ] || return 1
+	[ -f "$user_file" ] || return 0
+	value=$(cat "$user_file")
+	case "$value" in
+		*[!0-9]*) return 1 ;;
+	esac
+	printf '%s\n' "$value"
+}
 
 if [ -z "$uid" ]; then
 	if [ "$role" != session ]; then
+		# A broken session-user file must not cost the seat its access.
+		controller=$(configured_uid) || controller=
+		if [ -n "$controller" ] && getent passwd "$controller" >/dev/null; then
+			set_controller "$controller"
+		else
+			set_controller -1
+		fi
 		# logind owns the named active-seat ACL on host/general cards. Its
 		# uaccess builtin always grants rw; keep that entry but constrain the
 		# ACL mask to read-only. Chromium/Electron use O_RDWR while the
@@ -22,11 +51,11 @@ if [ -z "$uid" ]; then
 		chmod 0640 -- "$node"
 		exit 0
 	fi
-	user_file=/etc/hermes-kms/session-user
-	[ ! -e "$user_file" ] || [ ! -L "$user_file" ] || exit 1
-	if [ -f "$user_file" ]; then
-		uid=$(cat "$user_file")
-	fi
+	uid=$(configured_uid) || exit 1
+	set_controller "${uid:--1}"
+else
+	# A configfs card's access_uid already names its controller.
+	set_controller -1
 fi
 
 # A change event must revoke an old configured user's ACL before granting a
@@ -36,5 +65,5 @@ setfacl -b -- "$node"
 case "$uid" in
 	*[!0-9]*) exit 1 ;;
 esac
-getent passwd "$uid" >/dev/null || exit 0
+getent passwd "$uid" >/dev/null || { set_controller -1; exit 0; }
 setfacl -m "u:${uid}:r" -- "$node"

@@ -57,7 +57,7 @@ settings initially inherit module parameters, except for the generic identity.
 | `outputs` | 1–8 independent output pipelines on this card; default 1. |
 | `role` | `general` (default), `host`, or `session`; controls published role and packaged seat policy. |
 | `session_index` | 0–8; session-role cards require an unused 1–8 index. A live static pool or dynamic session card can already reserve it. |
-| `access_uid` | Local account UID for the packaged read-only render-node ACL; 0 means no explicit assignment. An unknown account receives no grant. |
+| `access_uid` | Local account UID for the packaged read-only render-node ACL; 0 means no explicit assignment. An unknown account receives no grant. It is also the only account (besides root) that may connect outputs on the card, unless root sets the device's `hermes_kms_control_uid` attribute. |
 | `min_width`, `min_height` | Mode-envelope minima, each 64–16384; enable-time checks additionally require an EDID-encodable fallback and minima no greater than 4095. |
 | `max_width`, `max_height` | Mode-envelope maxima, each 64–16384; must cover the corresponding minima and initial mode. |
 | `max_refresh_hz` | 1–1000 Hz, also bounding the initial refresh. |

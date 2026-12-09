@@ -100,6 +100,12 @@ extern "C" {
 #define HERMES_KMS_CURSOR_GEOMETRY_VALID	(1ULL << 9)
 
 /*
+ * SET_OUTPUT is refused with -EACCES when the device names a controller (its
+ * hermes_kms_control_uid sysfs attribute, else a configfs card's access_uid)
+ * and the descriptor was not opened by that account or with CAP_SYS_ADMIN,
+ * unless the descriptor already owns the output. Capture ioctls are not
+ * affected.
+ *
  * SET_OUTPUT request flags (uapi >= 15; older drivers reject any flag with
  * -EINVAL).
  *

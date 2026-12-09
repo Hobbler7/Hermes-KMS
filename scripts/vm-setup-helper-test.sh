@@ -122,6 +122,16 @@ for index in 1 2; do
 	done
 done
 
+# Only the configured account may connect outputs on the host and session cards.
+for index in 0 1 2; do
+	control=/sys/devices/platform/hermes-kms."$index"/hermes_kms_control_uid
+	[ -e "$control" ] || continue
+	[ "$(cat "$control")" = "$target_uid" ] || {
+		printf 'FAIL: %s is %s, expected %s\n' "$control" "$(cat "$control")" "$target_uid" >&2
+		FAIL=1
+	}
+done
+
 alternate_uid="$(id -u bin)"
 env HERMES_TEST_SYSTEMCTL_LOG="$SYSTEMCTL_LOG" PATH="$STUB_ROOT:$PATH" \
 	"$HELPER" configure --user "$alternate_uid" --session-devices 2 >/dev/null

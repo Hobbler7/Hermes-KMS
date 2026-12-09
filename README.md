@@ -295,7 +295,13 @@ user. Hermes-KMS control and capture ioctls work through an `O_RDONLY` fd. The
 restricted open mode is intentional: Chromium/Electron probe candidate GPUs
 with `O_RDWR`, so they skip this capture-only render node instead of selecting
 it as the system's renderer. Upgrade capture consumers with this policy (older
-clients that still open Hermes-KMS with `O_RDWR` receive `EACCES`). For a
+clients that still open Hermes-KMS with `O_RDWR` receive `EACCES`). Opening the
+node is not enough to connect an output: once the setup helper has stored the
+Hermes account, the udev helper writes it to the card's `hermes_kms_control_uid`
+attribute and `SET_OUTPUT` then accepts only descriptors that account (or root)
+opened. Capture through an owner's session token is unaffected. Without a
+configured account the driver keeps the earlier rule, where any opener may
+connect an idle output. For a
 private pool, install the optional broker package and configure the intended
 consumer. The setup helper stores that UID and grants it only the private
 read-only render-node ACLs, without udev's deprecated non-system `OWNER`
