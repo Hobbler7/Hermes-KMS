@@ -371,6 +371,12 @@ neither needs a separate check. `GET_*`, `WAIT_*`, `ACQUIRE_*`, `BIND` and
 `UNBIND` stay available to any opener, subject to the existing session-token
 rules.
 
+Frame and cursor DMA-BUFs exported from driver-owned buffers are read-only
+files, so a capture consumer cannot map them `PROT_WRITE`. GPU importers do not
+consult the file mode. A buffer the compositor rendered elsewhere and imported
+is handed back as the exporter's own DMA-BUF, whose mode the exporter chose;
+narrowing that would need a copy.
+
 The UID must resolve to a real account. The ACL helper removes stale entries on
 change and checks the account before granting access, so a card naming a UID
 that does not exist remains root-only rather than falling back to a wider grant.

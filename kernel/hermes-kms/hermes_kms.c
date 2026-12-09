@@ -2817,13 +2817,20 @@ hermes_kms_get_plane_dmabuf_locked(struct hermes_kms_export_cache *cache,
 	 *
 	 * Hand back the dma_buf it was imported from instead. That is the
 	 * buffer the GPU already understands, and the consumer imports it the
-	 * same way the compositor did.
+	 * same way the compositor did. Its file mode is whatever the exporter
+	 * chose (usually read-write); there is one file per dma_buf, so it
+	 * cannot be narrowed here without giving up zero-copy for a copy.
 	 */
 	if (obj->import_attach) {
 		dmabuf = obj->import_attach->dmabuf;
 		get_dma_buf(dmabuf);
 	} else {
-		dmabuf = drm_gem_prime_export(obj, O_RDWR);
+		/*
+		 * Consumers only read the scanout. A read-only file keeps a
+		 * capture descriptor from being mapped PROT_WRITE and drawn
+		 * into; device importers are not bound by the file mode.
+		 */
+		dmabuf = drm_gem_prime_export(obj, O_RDONLY);
 		if (IS_ERR(dmabuf))
 			return dmabuf;
 	}
