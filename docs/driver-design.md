@@ -331,30 +331,27 @@ work on an `O_RDONLY` DRM fd, while generic GPU probes that require `O_RDWR`
 cannot mistake the capture-only node for a renderer. This pool is designed for
 one consumer, not mutually untrusted consumers.
 
-`access_uid` closes it. A card created through configfs can name the uid it
-belongs to; the driver publishes that as the `hermes_kms_access_uid` sysfs
-attribute on the platform device and does not interpret it further, keeping
-device-node policy where the rest of it already lives. The packaged
-`92-hermes-kms-access.rules` keeps an explicitly assigned card root-only and
-removes the host `uaccess` tag; the short-lived udev ACL helper grants only that
-UID read access after the node has been created.
+A configfs card can name its own `access_uid`. The driver publishes it as
+`hermes_kms_access_uid` on the platform device and uses it as the default
+controller. The packaged `92-hermes-kms-access.rules` keeps an explicitly
+assigned card root-only and removes the host `uaccess` tag. The udev ACL
+helper grants only that UID read access after the node has been created.
 
 ### Control versus capture
 
-Read access to a render node is what a capture consumer needs, and capture is
-already gated on the owner fd or a bound session token. Taking control of an
-output is not: `SET_OUTPUT` on an idle output connects a monitor the desktop
-compositor extends onto, and DRM does not check the open mode on driver
-ioctls. Requiring `O_RDWR` would not help either. The packaged policy keeps the
-node read-only on purpose, and logind recalculates the ACL mask when the active
-session changes, so a writable fd does not reliably mean an administrator
-granted it.
+Capture requires the owner fd or a bound session token. Claiming an idle
+output with `SET_OUTPUT` connects a monitor that the compositor can extend the
+desktop onto. DRM does not check the open mode on driver ioctls. The packaged
+policy keeps the node read-only, and logind recalculates the ACL mask when
+the active session changes. The open mode cannot reliably identify the
+intended controller.
 
 The driver therefore gates control on the opener's credentials. Each platform
 device has a root-writable `hermes_kms_control_uid` attribute (empty when unset,
 `-1` clears it). When it is set, only descriptors whose opener had that host
-uid as fsuid, or `CAP_SYS_ADMIN` in the initial user namespace, may connect an
-output, or disconnect or reconfigure one they do not own. When it is unset, a
+uid as fsuid, or `CAP_SYS_ADMIN` in the initial user namespace, may claim an
+idle output or disconnect an unowned one. Only the owner can reconfigure or
+disconnect a live session. When the controller attribute is unset, a
 configfs card's `access_uid` plays the same role. With neither, any opener may
 connect an idle output, as before. An existing owner is never refused, so
 changing the controller does not tear down a running session. The comparison
@@ -363,19 +360,23 @@ host uid.
 
 The packaged udev helper sets the attribute to the uid in
 `/etc/hermes-kms/session-user` on host, general and session cards (it leaves it
-unset on cards with `access_uid`) before granting any ACL, and clears it when no
-valid account is configured. `SELECT_OUTPUT` only changes the calling fd's own
-target and cannot select another session's active output, and the owner-only
-`SESSION_ACCESS` operations need ownership, which only `SET_OUTPUT` grants, so
-neither needs a separate check. `GET_*`, `WAIT_*`, `ACQUIRE_*`, `BIND` and
+unset on cards with `access_uid`) and clears it when no valid account is
+configured. On private cards it removes stale ACL entries before applying a
+new controller and granting read access. The setup helper verifies the
+controller on each card and the private ACLs before restarting the brokers.
+
+`SELECT_OUTPUT` only changes the calling fd's target and cannot select
+another session's active output. Only `SET_OUTPUT` grants the ownership
+needed for owner-only `SESSION_ACCESS` operations. Neither operation needs
+a separate controller check. `GET_*`, `WAIT_*`, `ACQUIRE_*`, `BIND` and
 `UNBIND` stay available to any opener, subject to the existing session-token
 rules.
 
-Frame and cursor DMA-BUFs exported from driver-owned buffers are read-only
-files, so a capture consumer cannot map them `PROT_WRITE`. GPU importers do not
-consult the file mode. A buffer the compositor rendered elsewhere and imported
-is handed back as the exporter's own DMA-BUF, whose mode the exporter chose;
-narrowing that would need a copy.
+The driver exports its own frame and cursor DMA-BUFs with `O_RDONLY`.
+Consumers can read them through a shared CPU mapping. A request for
+`MAP_SHARED` with `PROT_WRITE` fails with `EACCES`. This file mode does not
+govern device DMA access. Imported compositor buffers retain the original
+exporter's DMA-BUF and its file mode.
 
 The UID must resolve to a real account. The ACL helper removes stale entries on
 change and checks the account before granting access, so a card naming a UID
