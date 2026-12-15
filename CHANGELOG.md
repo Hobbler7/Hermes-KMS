@@ -54,6 +54,21 @@ subject to change between minor releases.
 - Refer to Hermes consistently in the EGL/CUDA validation tool and driver test diagnostics.
 
 ### Fixed
+- dkms.conf no longer sets `CLEAN`, which DKMS 3.1 and later ignore and warn
+  about ("Deprecated feature: CLEAN") on every build; DKMS starts each build
+  from a fresh copy of the source either way.
+
+- A card whose probe failed while publishing its first sysfs attribute gives
+  its output numbers back. It kept them, so a later card could not use them
+  and a fixed `serial_base` could conflict with outputs that no longer
+  existed.
+
+- Upgrading the Fedora RPM unregisters the old version from DKMS. The
+  package removed its DKMS registration only when it was erased, so an upgrade
+  left the previous version registered with its source gone, and DKMS kept
+  trying to build it for new kernels. The incoming package now drops every
+  other registered version when it is installed, which also cleans up after an
+  upgrade from 0.4.1.
 
 - A connector's status in sysfs follows the output when it is connected or
   disconnected. DRM only refreshed it on a probe, so a session card whose
@@ -71,6 +86,11 @@ subject to change between minor releases.
   failed, which could close a file another thread of the caller had opened
   under that number in between. Descriptors are now reserved as they are
   exported, then installed together or given back.
+
+- The 32-bit ACQUIRE_FRAME path does the same. A 32-bit client on a 64-bit
+  kernel still had its descriptors installed before the reply was copied back,
+  and closed by number if that copy failed. They now stay reserved until the
+  reply has reached the caller.
 
 - The module builds on Linux 7.4. That release removed `.reset` from
   `struct drm_crtc_funcs` and `struct drm_plane_funcs` in favour of the
