@@ -101,6 +101,16 @@ fixes that 0.4.1 lacks.
   other registered version when it is installed, which also cleans up after an
   upgrade from 0.4.1.
 
+- Connecting an output is limited to the configured Hermes account. Each
+  device has a root-writable `hermes_kms_control_uid` attribute, which the
+  packaged udev helper sets from `/etc/hermes-kms/session-user`; a configfs
+  card's `access_uid` serves when it is unset. Other accounts that can open
+  the render node still capture with a session token but get `EACCES` from
+  `SET_OUTPUT`. Hosts without a configured account keep the earlier behaviour.
+
+- Frame and cursor DMA-BUFs exported from driver-owned buffers are read-only
+  files. Capture consumers only read them.
+
 - A connector's status in sysfs follows the output when it is connected or
   disconnected. DRM only refreshed it on a probe, so a session card whose
   compositor had exited kept reading `connected` after its output was turned
