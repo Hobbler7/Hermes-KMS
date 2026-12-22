@@ -444,6 +444,14 @@ struct hermes_kms_output {
 	struct mutex export_lock;
 	struct hermes_kms_export_cache frame_export_cache;
 	struct hermes_kms_export_cache cursor_export_cache;
+	/*
+	 * Pre-signalled stub fence reused for sync_file exports of an idle
+	 * buffer, instead of allocating a fresh stub per acquire. Created
+	 * lazily under state_lock (export_sync_file holds it) and put at
+	 * device removal. Each sync_file takes its own reference through the
+	 * existing export path; this field holds the cache's reference.
+	 */
+	struct dma_fence *idle_stub_fence;
 	u64 access_token[2];
 	atomic64_t authorization_generation;
 	/*
@@ -1742,8 +1750,16 @@ static int hermes_kms_enable_vblank(struct drm_crtc *crtc)
 
 	output->vblank_period = ns_to_ktime(period_ns);
 	WRITE_ONCE(output->vblank_timer_enabled, true);
+	/*
+	 * Pin to the arming CPU: an unpinned REL timer can migrate between
+	 * arming and firing, and migration jitter lands directly on the
+	 * synthetic vsync that paces the compositor. Restarts keep the pin.
+	 * This path only compiles on kernels without the DRM-owned vblank
+	 * timer helper (HERMES_KMS_HAVE_DRM_VBLANK_TIMER=0, e.g. 6.8 LTS);
+	 * on newer kernels the DRM core owns the timer and this is inert.
+	 */
 	hrtimer_start(&output->vblank_timer, output->vblank_period,
-		      HRTIMER_MODE_REL);
+		      HRTIMER_MODE_REL_PINNED);
 	return 0;
 }
 
@@ -3018,9 +3034,13 @@ out:
  * and the consumer (e.g. VAAPI) must wait for that before sampling. Falls back
  * to an already-signalled stub when the buffer is idle, which is the common
  * case for this driver's synchronous update path.
+ *
+ * Caller must hold state_lock: the idle path lazily creates (and reuses)
+ * output->idle_stub_fence under it.
  */
 static struct dma_fence *
-hermes_kms_frame_fence(struct drm_framebuffer *fb, u64 timestamp_ns)
+hermes_kms_frame_fence(struct hermes_kms_output *output,
+		       struct drm_framebuffer *fb)
 {
 	struct dma_resv *seen[ARRAY_SIZE(fb->pitches)];
 	struct dma_fence *fences[ARRAY_SIZE(fb->pitches)];
@@ -3085,7 +3105,23 @@ put_fences:
 	return ERR_PTR(ret);
 
 idle:
-	return dma_fence_allocate_private_stub(ns_to_ktime(timestamp_ns));
+	/*
+	 * The buffer is idle: hand out a reference to the output's cached
+	 * pre-signalled stub instead of allocating a fresh one per acquire.
+	 * The stub's timestamp is fixed at creation and nothing reads it —
+	 * consumers poll the sync_file and read SYNC_IOC_FILE_INFO status,
+	 * and the per-frame timestamp reaches userspace through the
+	 * ACQUIRE_FRAME/WAIT_FRAME response structs.
+	 */
+	if (!output->idle_stub_fence) {
+		struct dma_fence *stub =
+			dma_fence_allocate_private_stub(ktime_get());
+
+		if (IS_ERR(stub))
+			return stub;
+		output->idle_stub_fence = stub;
+	}
+	return dma_fence_get(output->idle_stub_fence);
 }
 
 static int hermes_kms_export_sync_file(struct hermes_kms_output *output,
@@ -3094,8 +3130,7 @@ static int hermes_kms_export_sync_file(struct hermes_kms_output *output,
 				       u64 authorization_generation,
 				       bool cursor_buffer,
 				       u64 sequence,
-				       u64 image_sequence,
-				       u64 timestamp_ns, int *sync_file_fd,
+				       u64 image_sequence, int *sync_file_fd,
 				       struct hermes_kms_fd_batch *batch)
 {
 	struct dma_fence *fence;
@@ -3134,7 +3169,7 @@ static int hermes_kms_export_sync_file(struct hermes_kms_output *output,
 		goto out;
 	}
 
-	fence = hermes_kms_frame_fence(fb, timestamp_ns);
+	fence = hermes_kms_frame_fence(output, fb);
 	if (IS_ERR(fence)) {
 		ret = PTR_ERR(fence);
 		goto out;
@@ -3357,7 +3392,6 @@ static int hermes_kms_acquire_frame_core(struct drm_device *drm, void *data,
 		ret = hermes_kms_export_sync_file(
 			output, fb, framebuffer_generation,
 			authorization_generation, false, sequence, 0,
-			frame->timestamp_ns,
 			&frame->sync_file_fd, batch);
 		if (!ret)
 			frame->flags |= HERMES_KMS_FRAME_SYNC_FILE_VALID;
@@ -3574,7 +3608,7 @@ static int hermes_kms_acquire_cursor_core(struct drm_device *drm, void *data,
 		ret = hermes_kms_export_sync_file(
 			output, fb, cursor_generation, authorization_generation,
 			true, cursor->sequence, cursor->image_sequence,
-			cursor->timestamp_ns, &cursor->sync_file_fd, batch);
+			&cursor->sync_file_fd, batch);
 		if (!ret)
 			cursor->flags |= HERMES_KMS_CURSOR_SYNC_FILE_VALID;
 	}
@@ -5251,6 +5285,14 @@ static void hermes_kms_remove(struct platform_device *pdev)
 		output->cursor_framebuffer = NULL;
 		hermes_kms_clear_frame_locked(output);
 		hermes_kms_clear_cursor_metadata_locked(output);
+		/*
+		 * The idle stub is created under state_lock and shared with
+		 * every sync_file already handed out (each holds its own
+		 * reference, released when its fd closes); drop the cache's
+		 * reference here.
+		 */
+		dma_fence_put(output->idle_stub_fence);
+		output->idle_stub_fence = NULL;
 		mutex_unlock(&output->state_lock);
 
 		mutex_lock(&output->export_lock);
