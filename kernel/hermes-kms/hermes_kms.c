@@ -363,6 +363,17 @@ static bool hermes_kms_dynamic_devices_available(void);
 struct hermes_kms_export_cache {
 	struct drm_gem_object *obj[4];
 	struct dma_buf *dmabuf[4];
+	/*
+	 * Lifetime telemetry, protected by the owning output's export_lock
+	 * like the entries above. A "miss" re-exports (or hands back the
+	 * importer's own dma-buf), which is the work the cache exists to
+	 * avoid; a compositor that alternates scanout buffers shows up here
+	 * as misses tracking frame_update_count. Never reset by
+	 * hermes_kms_drop_export_cache_locked(): dropping entries on flip or
+	 * disconnect must not erase the measurement.
+	 */
+	u64 hit_count;
+	u64 miss_count;
 };
 
 struct hermes_kms_output {
@@ -2796,9 +2807,11 @@ hermes_kms_get_plane_dmabuf_locked(struct hermes_kms_export_cache *cache,
 		return ERR_PTR(-EINVAL);
 
 	if (cache->obj[index] == obj && cache->dmabuf[index]) {
+		cache->hit_count++;
 		get_dma_buf(cache->dmabuf[index]);
 		return cache->dmabuf[index];
 	}
+	cache->miss_count++;
 
 	/*
 	 * The scanout object is not always one we allocated. A compositor that
@@ -4398,6 +4411,23 @@ static int hermes_kms_stats_show(struct seq_file *m, void *data)
 			   output->dmabuf_export_count);
 		seq_printf(m, "dmabuf_export_fail:    %llu\n",
 			   output->dmabuf_export_fail_count);
+		/*
+		 * Cache counters are written under export_lock; take it here
+		 * (state -> export, the documented order) so the read is
+		 * consistent. Misses tracking frame_update_count means the
+		 * compositor alternates scanout buffers and the single-entry
+		 * cache is re-exporting every frame.
+		 */
+		mutex_lock(&output->export_lock);
+		seq_printf(m, "export_cache_frame_hit:  %llu\n",
+			   output->frame_export_cache.hit_count);
+		seq_printf(m, "export_cache_frame_miss: %llu\n",
+			   output->frame_export_cache.miss_count);
+		seq_printf(m, "export_cache_cursor_hit:  %llu\n",
+			   output->cursor_export_cache.hit_count);
+		seq_printf(m, "export_cache_cursor_miss: %llu\n",
+			   output->cursor_export_cache.miss_count);
+		mutex_unlock(&output->export_lock);
 		seq_printf(m, "sync_file_export:      %llu\n",
 			   output->sync_file_export_count);
 		seq_printf(m, "sync_file_export_fail: %llu\n",
