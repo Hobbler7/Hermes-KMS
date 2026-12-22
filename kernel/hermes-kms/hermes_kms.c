@@ -520,6 +520,13 @@ struct hermes_kms_output {
 	u32 framebuffer_damage_y2;
 	u64 color_state_change_count;
 	u64 frame_update_count;
+	/*
+	 * Flushes that carried a new scanout framebuffer but no connector
+	 * state. Handled by tracking with the default SDR color instead of
+	 * dropping the frame; a non-zero count means some compositor path
+	 * commits planes without connector state.
+	 */
+	u64 flush_no_connector_count;
 	atomic64_t vblank_count;	   /* vblanks the software timer has fired */
 	atomic64_t vblank_overrun_count;  /* timer ticks that fell behind */
 	u64 last_vblank_callback_ns;
@@ -1867,6 +1874,7 @@ static void hermes_kms_crtc_atomic_flush(struct drm_crtc *crtc,
 {
 	struct hermes_kms_output *output =
 		crtc_to_hermes_kms_output(crtc);
+	struct drm_device *drm = &output->hdev->drm;
 	struct drm_plane *plane = &output->primary;
 	struct drm_plane_state *cursor_state;
 	struct drm_plane_state *old_plane_state;
@@ -1879,17 +1887,34 @@ static void hermes_kms_crtc_atomic_flush(struct drm_crtc *crtc,
 		.flags = HERMES_KMS_COLOR_VALID | HERMES_KMS_COLOR_RGB_FULL_RANGE,
 	};
 
-	if (WARN_ON(!conn_state))
-		return;
-	color.colorspace = conn_state->colorspace;
-	if (conn_state->hdr_output_metadata) {
-		const struct hdr_output_metadata *hdr =
-			conn_state->hdr_output_metadata->data;
+	/*
+	 * A commit can carry a new scanout framebuffer without connector
+	 * state (plane-only page flips from some compositor paths). The old
+	 * code dropped the whole flush on that: no sequence bump, no wakeup,
+	 * and any flip-completion event left un-armed, stalling the consumer
+	 * until its next timeout. Track with the default SDR color instead -
+	 * the color struct above is already initialized for that - and keep
+	 * the rest of the flush running. The next commit carrying connector
+	 * state restores the real colour metadata; the count and the log keep
+	 * an unexpected path visible.
+	 */
+	if (!conn_state) {
+		output->flush_no_connector_count++;
+		drm_err_ratelimited(drm,
+				    "%s flush without connector state; tracking with default SDR color (count %llu)\n",
+				    output->output_name,
+				    output->flush_no_connector_count);
+	} else {
+		color.colorspace = conn_state->colorspace;
+		if (conn_state->hdr_output_metadata) {
+			const struct hdr_output_metadata *hdr =
+				conn_state->hdr_output_metadata->data;
 
-		color.flags |= HERMES_KMS_COLOR_HDR_VALID;
-		/* Copy fields, not the blob's untrusted trailing padding. */
-		color.hdr.metadata_type = hdr->metadata_type;
-		color.hdr.hdmi_metadata_type1 = hdr->hdmi_metadata_type1;
+			color.flags |= HERMES_KMS_COLOR_HDR_VALID;
+			/* Copy fields, not the blob's untrusted trailing padding. */
+			color.hdr.metadata_type = hdr->metadata_type;
+			color.hdr.hdmi_metadata_type1 = hdr->hdmi_metadata_type1;
+		}
 	}
 
 	new_plane_state = drm_atomic_get_new_plane_state(state, plane);
@@ -4427,6 +4452,8 @@ static int hermes_kms_stats_show(struct seq_file *m, void *data)
 				   &output->frame_sequence));
 		seq_printf(m, "frame_update_count:    %llu\n",
 			   output->frame_update_count);
+		seq_printf(m, "flush_no_connector:   %llu\n",
+			   output->flush_no_connector_count);
 		seq_printf(m, "color_state_changes:   %llu\n",
 			   output->color_state_change_count);
 		seq_printf(m, "color_flags:           0x%x\n",
