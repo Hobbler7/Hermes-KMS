@@ -360,12 +360,32 @@ static unsigned int hermes_kms_live_device_count(void)
 /* Defined with the configfs subsystem, below the KMS and ioctl code. */
 static bool hermes_kms_dynamic_devices_available(void);
 
+/*
+ * Ways per plane slot in the export cache. Compositors scan out of a small
+ * pool of buffers that rotates across flips (measured: KWin cycles three
+ * framebuffers, ids 47/48/50), so a single entry per slot misses on every
+ * flip and re-exports continuously. Four ways cover the measured pool with
+ * margin; a compositor with a larger pool degrades to the old behaviour
+ * (LRU churn) instead of failing. Each installed way holds one GEM reference
+ * and one dma-buf reference, so pointer equality cannot suffer an ABA reuse
+ * after an imported GEM wrapper is destroyed.
+ */
+#define HERMES_KMS_EXPORT_CACHE_WAYS 4
+
+struct hermes_kms_export_cache_way {
+	struct drm_gem_object *obj;
+	struct dma_buf *dmabuf;
+};
+
 struct hermes_kms_export_cache {
-	struct drm_gem_object *obj[4];
-	struct dma_buf *dmabuf[4];
 	/*
-	 * Lifetime telemetry, protected by the owning output's export_lock
-	 * like the entries above. A "miss" re-exports (or hands back the
+	 * [plane slot][way], in LRU order: way 0 is the most recently used.
+	 * All entries and counters are protected by the owning output's
+	 * export_lock.
+	 */
+	struct hermes_kms_export_cache_way ways[4][HERMES_KMS_EXPORT_CACHE_WAYS];
+	/*
+	 * Lifetime telemetry. A "miss" re-exports (or hands back the
 	 * importer's own dma-buf), which is the work the cache exists to
 	 * avoid; a compositor that alternates scanout buffers shows up here
 	 * as misses tracking frame_update_count. Never reset by
@@ -412,10 +432,14 @@ struct hermes_kms_output {
 	 * ACQUIRE_FRAME (60+ times per second) would force the consumer to
 	 * re-import and re-map on every frame, defeating zero-copy. Cache the
 	 * exported dma_buf keyed by the GEM object pointer and hand out a fresh
-	 * fd referencing the cached dma_buf while the BO is unchanged. The cache
-	 * holds a GEM reference as well as a dma-buf reference so pointer equality
-	 * cannot suffer an ABA reuse after an imported GEM wrapper is destroyed.
-	 * Protected by export_lock.
+	 * fd referencing the cached dma_buf while the BO is unchanged. The
+	 * compositor rotates a small pool of scanout buffers across flips, so
+	 * the cache is N-way LRU per plane slot (see
+	 * HERMES_KMS_EXPORT_CACHE_WAYS); a single entry missed on every flip
+	 * with KWin. The cache holds a GEM reference as well as a dma-buf
+	 * reference per way so pointer equality cannot suffer an ABA reuse
+	 * after an imported GEM wrapper is destroyed. Protected by
+	 * export_lock.
 	 */
 	struct mutex export_lock;
 	struct hermes_kms_export_cache frame_export_cache;
@@ -761,20 +785,28 @@ hermes_kms_unlock_scoped_output(struct hermes_kms_file *context,
 	mutex_unlock(&context->lock);
 }
 
-/* Drop every cached dma-buf export. Caller must hold export_lock. */
+/*
+ * Drop every cached dma-buf export. Caller must hold export_lock. The
+ * hit/miss counters are lifetime telemetry and survive the drop.
+ */
 static void
 hermes_kms_drop_export_cache_locked(struct hermes_kms_export_cache *cache)
 {
-	unsigned int i;
+	unsigned int plane, way;
 
-	for (i = 0; i < ARRAY_SIZE(cache->dmabuf); i++) {
-		if (cache->dmabuf[i]) {
-			dma_buf_put(cache->dmabuf[i]);
-			cache->dmabuf[i] = NULL;
-		}
-		if (cache->obj[i]) {
-			drm_gem_object_put(cache->obj[i]);
-			cache->obj[i] = NULL;
+	for (plane = 0; plane < ARRAY_SIZE(cache->ways); plane++) {
+		for (way = 0; way < HERMES_KMS_EXPORT_CACHE_WAYS; way++) {
+			struct hermes_kms_export_cache_way *entry =
+				&cache->ways[plane][way];
+
+			if (entry->dmabuf) {
+				dma_buf_put(entry->dmabuf);
+				entry->dmabuf = NULL;
+			}
+			if (entry->obj) {
+				drm_gem_object_put(entry->obj);
+				entry->obj = NULL;
+			}
 		}
 	}
 }
@@ -2801,15 +2833,30 @@ hermes_kms_get_plane_dmabuf_locked(struct hermes_kms_export_cache *cache,
 {
 	struct drm_gem_object *obj;
 	struct dma_buf *dmabuf;
+	struct hermes_kms_export_cache_way *ways = cache->ways[index];
+	unsigned int i;
 
 	obj = drm_gem_fb_get_obj(fb, index);
 	if (!obj)
 		return ERR_PTR(-EINVAL);
 
-	if (cache->obj[index] == obj && cache->dmabuf[index]) {
+	/*
+	 * LRU scan; a hit promotes the way to the front. An installed way
+	 * always has both pointers, but check dmabuf anyway so a half-cleared
+	 * entry can never be handed out.
+	 */
+	for (i = 0; i < HERMES_KMS_EXPORT_CACHE_WAYS; i++) {
+		if (ways[i].obj != obj || !ways[i].dmabuf)
+			continue;
+		if (i > 0) {
+			struct hermes_kms_export_cache_way way = ways[i];
+
+			memmove(&ways[1], &ways[0], i * sizeof(ways[0]));
+			ways[0] = way;
+		}
 		cache->hit_count++;
-		get_dma_buf(cache->dmabuf[index]);
-		return cache->dmabuf[index];
+		get_dma_buf(ways[0].dmabuf);
+		return ways[0].dmabuf;
 	}
 	cache->miss_count++;
 
@@ -2847,15 +2894,23 @@ hermes_kms_get_plane_dmabuf_locked(struct hermes_kms_export_cache *cache,
 			return dmabuf;
 	}
 
-	/* Replace the cache entry; the cache holds one reference to each object. */
-	if (cache->dmabuf[index])
-		dma_buf_put(cache->dmabuf[index]);
-	if (cache->obj[index])
-		drm_gem_object_put(cache->obj[index]);
+	/*
+	 * Insert at the front and evict the least recently used way. The
+	 * evicted way's references are dropped exactly as the old
+	 * single-entry replacement dropped them; each installed way holds
+	 * one GEM reference and one dma-buf reference for the cache, while
+	 * the returned reference belongs to the caller (the fd batch).
+	 */
+	if (ways[HERMES_KMS_EXPORT_CACHE_WAYS - 1].dmabuf)
+		dma_buf_put(ways[HERMES_KMS_EXPORT_CACHE_WAYS - 1].dmabuf);
+	if (ways[HERMES_KMS_EXPORT_CACHE_WAYS - 1].obj)
+		drm_gem_object_put(ways[HERMES_KMS_EXPORT_CACHE_WAYS - 1].obj);
+	memmove(&ways[1], &ways[0],
+		(HERMES_KMS_EXPORT_CACHE_WAYS - 1) * sizeof(ways[0]));
 	get_dma_buf(dmabuf);
 	drm_gem_object_get(obj);
-	cache->dmabuf[index] = dmabuf;
-	cache->obj[index] = obj;
+	ways[0].obj = obj;
+	ways[0].dmabuf = dmabuf;
 
 	return dmabuf;
 }
